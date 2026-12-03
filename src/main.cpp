@@ -500,6 +500,51 @@ String savedSsid()
     return s;
 }
 
+// Waits until no key has been down for quietMs (gives up after maxMs). The
+// key scan can report a held key as released and pressed again, so ignoring
+// the keys held at the start is not enough.
+void waitKeysReleased(uint32_t quietMs = 150, uint32_t maxMs = 3000)
+{
+    uint32_t start = millis(), quietSince = millis();
+    while (millis() - start < maxMs) {
+        M5Cardputer.update();
+        if (!M5Cardputer.Keyboard.keyList().empty()) quietSince = millis();
+        else if (millis() - quietSince >= quietMs) return;
+        delay(10);
+    }
+}
+
+// Shows a message and waits: Enter = yes, Fn+` = no. The Enter that opened
+// it must be released first, so the prompt cannot answer itself.
+bool askYesNo(const String& title, const String& body)
+{
+    ui::message(title, body, 0xCC3333);
+    waitKeysReleased();
+    delay(250);  // keep the prompt readable before taking an answer
+    auto down = initialDown();
+    while (true) {
+        KeyEvent ev;
+        if (!pollKey(ev, down)) {
+            delay(10);
+            continue;
+        }
+        if (isEsc(ev)) return false;
+        if ((uint8_t)ev.first == KEY_ENTER) return true;
+    }
+}
+
+bool bleEnabled() { return g_prefs.getBool("ble", true); }
+
+// Restarts with Bluetooth on or off (it can only be started/stopped at boot).
+void restartWithBle(bool on, bool wifiOn)
+{
+    g_prefs.putBool("ble", on);
+    g_prefs.putBool("web", wifiOn);
+    ui::message("Restarting", on ? "Bluetooth on" : "Bluetooth off, Wi-Fi on", 0x2299FF);
+    delay(800);
+    ESP.restart();
+}
+
 // Starts Wi-Fi in the background with the saved network. With pickFirst (or
 // no saved network) the user chooses a network and password first.
 void webEnable(bool pickFirst)
@@ -517,7 +562,19 @@ void webEnable(bool pickFirst)
     String pass = p.getString("pass", "");
     p.end();
     if (ESP.getFreeHeap() < 50000) {
-        notice(String("Not enough memory for Wi-Fi (") + ESP.getFreeHeap() / 1024 + " KB)", true, 5000);
+        // Bluetooth takes ~80 KB and can only be dropped at boot. Ask here (the
+        // footer notice used before was hidden behind the Wi-Fi menu).
+        const String freeKb = String(ESP.getFreeHeap() / 1024);
+        if (bleEnabled()) {
+            if (askYesNo("Not enough memory",
+                         "Wi-Fi needs ~50 KB, only " + freeKb + " KB free.\nBluetooth uses ~80 KB.\n\n"
+                         "Enter: restart with Bluetooth\noff (USB keeps working)\nFn+`: cancel"))
+                restartWithBle(false, true);
+        } else {
+            askYesNo("Not enough memory", "Wi-Fi needs ~50 KB, only " + freeKb + " KB free.\n\nEnter / Fn+`: back");
+        }
+        absorbHeldKeys();
+        g_dirty = true;
         return;
     }
     g_prefs.putBool("web", true);
@@ -548,6 +605,7 @@ void wifiMenu()
         items.push_back(on ? "Turn Wi-Fi off" : "Turn Wi-Fi on");
         items.push_back(saved.isEmpty() ? "Choose network" : "Change network");
         items.push_back("Access code: " + g_accessCode);  // for the web page
+        items.push_back(bleEnabled() ? "Bluetooth: on (restart)" : "Bluetooth: off (restart)");
         items.push_back("Close");
 
         String title = "Wi-Fi: ";
@@ -593,6 +651,12 @@ void wifiMenu()
                 webEnable(true);
             } else if (sel == 2) {
                 continue;  // the access code row is information only
+            } else if (sel == 3) {
+                bool on = !bleEnabled();
+                if (askYesNo(on ? "Bluetooth on?" : "Bluetooth off?",
+                             on ? "Restart with Bluetooth on.\nWi-Fi may not have enough\nmemory then.\n\nEnter: restart   Fn+`: cancel"
+                                : "Restart with Bluetooth off.\nFrees ~80 KB for Wi-Fi;\nUSB keeps working.\n\nEnter: restart   Fn+`: cancel"))
+                    restartWithBle(on, web::state() != web::State::Off);
             } else {
                 break;
             }
@@ -987,8 +1051,9 @@ void setup()
     DLOG("[diag] config ok, %u profiles heap=%u\n", (unsigned)g_cfg.profiles.size(), ESP.getFreeHeap());
 
     // The device name comes from the config, so HID starts afterwards.
-    ui::splash(2, "Starting USB and Bluetooth...");
-    out::begin(g_cfg.deviceName.c_str());
+    const bool ble = bleEnabled();
+    ui::splash(2, ble ? "Starting USB and Bluetooth..." : "Starting USB (Bluetooth off)...");
+    out::begin(g_cfg.deviceName.c_str(), ble);
     DLOG("[diag] hid begin ok heap=%u\n", ESP.getFreeHeap());
     ui::splash(3, "Preparing web setup...");
 
